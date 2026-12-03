@@ -1,8 +1,8 @@
 #include <Arduino.h>
 #include <DHTesp.h>
 
-// Fiziksel DS18B20 baglandiktan ve kutuphaneler kurulduktan sonra 1 yap.
-#define DS18B20_ETKIN 0
+// GPIO4'e bagli fiziksel DS18B20 sunum surumunde etkindir.
+#define DS18B20_ETKIN 1
 #if DS18B20_ETKIN
 #include <OneWire.h>
 #include <DallasTemperature.h>
@@ -19,7 +19,7 @@
 #include <strings.h>
 #include <time.h>
 
-// Evindeki 2.4 GHz Wi-Fi bilgilerini yalnizca kendi bilgisayarinda yaz.
+// 2.4 GHz Wi-Fi bilgilerini Git tarafindan dislanan yerel secrets.h dosyasina yaz.
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
@@ -44,7 +44,17 @@ constexpr unsigned long KAPAK_ALARM_SURESI_MS = 5000;
 constexpr unsigned long OLCUM_ARALIGI_MS = 2500;
 constexpr uint32_t BUZZER_FREKANSI_HZ = 2000;
 constexpr uint8_t PWM_COZUNURLUGU = 8;
-constexpr uint32_t YARI_GOREV_DONGUSU = 1U << (PWM_COZUNURLUGU - 1);
+// Pasif buzzer PWM ayari. 0 sessiz, 50 onceki ayar.
+constexpr uint8_t BUZZER_PWM_YUZDESI = 15;
+static_assert(BUZZER_PWM_YUZDESI <= 50, "Buzzer PWM degeri 0 ile 50 arasinda olmali.");
+constexpr uint32_t BUZZER_GOREV_DONGUSU =
+    (1U << PWM_COZUNURLUGU) * BUZZER_PWM_YUZDESI / 100U;
+
+// Demo esikleri. Fan, kutu soguyana kadar acik kalir.
+constexpr float FAN_SICAKLIK_AC_C = 28.0f;
+constexpr float FAN_SICAKLIK_KAPAT_C = 27.0f;
+static_assert(FAN_SICAKLIK_KAPAT_C < FAN_SICAKLIK_AC_C,
+              "Kapatma esigi acma esiginden dusuk olmali.");
 
 // DigiCert Global Root G2. TLS, sunucu adini ve sertifika zincirini dogrular.
 const char ADAFRUIT_IO_KOK_SERTIFIKA[] = R"PEM(-----BEGIN CERTIFICATE-----
@@ -84,6 +94,7 @@ unsigned long sonOlcumAni = 0;
 bool kapakAcikti = false;
 bool alarmAktif = false;
 bool manuelFanIstegi = false;
+bool sicaklikFanIstegi = false;
 bool fanAcik = false;
 bool buzzerHazir = false;
 bool wifiBagli = false;
@@ -131,11 +142,20 @@ void wifiGuncelle(unsigned long simdi) {
   }
 
   if (simdi - sonWifiDenemesi >= WIFI_DENEME_ARALIGI_MS) {
+    Serial.printf("Wi-Fi: IP yok, durum=%d. Yeniden deneniyor.\n", static_cast<int>(WiFi.status()));
     wifiBaglantisiniBaslat(simdi);
   }
 }
 
 void mqttGorevi(void *) {
+  WiFi.onEvent([](arduino_event_id_t olay, arduino_event_info_t bilgi) {
+    if (olay == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      const unsigned int neden = bilgi.wifi_sta_disconnected.reason;
+      Serial.printf("Wi-Fi baglanti nedeni: %u\n", neden);
+    } else if (olay == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+      Serial.println("Wi-Fi: Erisim noktasi baglandi, IP bekleniyor.");
+    }
+  });
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);
   wifiBaglantisiniBaslat(millis());
@@ -266,7 +286,7 @@ void mqttGorevi(void *) {
 
 void aioBilgileriniAl(const char *bilgiler) {
   if (strcmp(WIFI_AGI, "WIFI_ADINI_YAZ") == 0) {
-    Serial.println("Once sketch'in basindaki Wi-Fi adi ve sifresini duzenle.");
+    Serial.println("Wi-Fi bilgilerini yerel secrets.h dosyasina yazip yeniden yukle.");
     return;
   }
 
@@ -401,14 +421,9 @@ void loop() {
     digitalWrite(YESIL_LED_PINI, alarmAktif ? LOW : HIGH);
     digitalWrite(KIRMIZI_LED_PINI, alarmAktif ? HIGH : LOW);
     if (buzzerHazir) {
-      ledcWrite(BUZZER_PINI, alarmAktif ? YARI_GOREV_DONGUSU : 0);
+      ledcWrite(BUZZER_PINI, alarmAktif ? BUZZER_GOREV_DONGUSU : 0);
     }
     Serial.println(alarmAktif ? "Kapak alarmi: ACIK" : "Kapak alarmi: KAPALI");
-  }
-
-  const bool istenenFanDurumu = manuelFanIstegi || alarmAktif;
-  if (istenenFanDurumu != fanAcik) {
-    fanAyarla(istenenFanDurumu);
   }
 
   if (simdi - sonOlcumAni >= OLCUM_ARALIGI_MS) {
@@ -417,11 +432,15 @@ void loop() {
     const float kutuSicakligi = kutuSensoru.getTempCByIndex(0);
     kutuSensoru.requestTemperatures();
     if (isfinite(kutuSicakligi) && kutuSicakligi >= -55.0f && kutuSicakligi <= 125.0f) {
+      // Ara bolgede son sicaklik istegi korunur.
+      sicaklikFanIstegi = kutuSicakligi >= FAN_SICAKLIK_AC_C ||
+                          (sicaklikFanIstegi && kutuSicakligi > FAN_SICAKLIK_KAPAT_C);
       Serial.printf("Kutu: %.2f C\n", kutuSicakligi);
       if (kutuSicaklikKuyrugu != nullptr) {
         xQueueOverwrite(kutuSicaklikKuyrugu, &kutuSicakligi);
       }
     } else {
+      // Gecersiz olcumde son gecerli sicaklik istegi korunur.
       if (kutuSicaklikKuyrugu != nullptr) {
         xQueueReset(kutuSicaklikKuyrugu);
       }
@@ -434,6 +453,11 @@ void loop() {
     } else {
       Serial.println("DHT22 okunamadi.");
     }
+  }
+
+  const bool istenenFanDurumu = manuelFanIstegi || alarmAktif || sicaklikFanIstegi;
+  if (istenenFanDurumu != fanAcik) {
+    fanAyarla(istenenFanDurumu);
   }
 
   delay(10);
